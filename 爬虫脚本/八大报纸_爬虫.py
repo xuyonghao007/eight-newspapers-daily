@@ -16,7 +16,8 @@
     https://www.qstheory.cn/  —— 每日只做增量检查，无新期次时不写盘
 
 另含新华社系《参考消息》（每日，网络版）:
-    https://ckxxapp.ckxx.net/  —— 多频道列表 JSON + 正文内嵌 contentTxt，含全文本
+    https://www.cankaoxiaoxi.com/  —— 运行时递归发现版面频道（约 39 个），
+    取各频道 list.json 按日期过滤，正文取自文章页内嵌 contentTxt；纯视频频道不纳入
 
 存储结构:
     数据/八大报纸/人民日报/2026/2026-10-27.csv     # 每报每日一张表
@@ -740,9 +741,41 @@ def run_qiushi(date, fetch_body=True, refresh=False):
 
 # ---------------------------------------------------------------- 新华社系：参考消息
 CK_BASE = 'https://ckxxapp.ckxx.net'
-# 参考消息网当前仍在更新的频道（其余频道长期停更，命中为空即自动跳过）
-CK_CHANNELS = ['cankaodygz', 'news', 'china', 'guoji', 'rck', 'gd', 'kjyy',
-               'whly', 'df', 'wenyu', '666', 'mzpp', 'ym', 'photo', 'tyjk', 'zk']
+CK_SIGN = '5a4e510767bb46caa983f9f6b00a512e'
+CK_SITE = '2b0cbbb1d563414393513f147f7e9799'
+CK_API = 'https://www.cankaoxiaoxi.com/configapi/api/config/channel/getChildChannelListByCode'
+# 站点导航顶层（pchome/home/yyzx/special），递归取子频道
+CK_TOPS = ('pchome', 'home', 'yyzx', 'special')
+# 频道发现失败时的兜底（2026-12 实测有效的版面频道）
+CK_FALLBACK = ['diyi', 'zhongguo', 'gj', 'guandian', 'ruick', 'tiyujk', 'kejiyy',
+               'wenhualy', 'cankaomt', 'cankaozk', 'junshi', 'minzupp', 'cankaorw',
+               'cj', 'df1', 'yiming', 'pc_wenyu']
+# 纯视频与平台功能页：无正文，不纳入
+CK_SKIP = {'video', 'rzqy', 'wdrw', 'cjwt', 'ptgg', 'marking', 'international'}
+
+
+def ck_channels():
+    """递归发现参考消息网当前频道别名"""
+    found = {}
+
+    def walk(code, depth=0):
+        url = f'{CK_API}?appId={CK_SIGN}&siteId={CK_SITE}&code={code}'
+        try:
+            raw = fetch(url)
+            data = json.loads(raw) if raw else {}
+        except Exception:
+            return
+        for c in data.get('children') or []:
+            alias = c.get('alias')
+            if not alias or alias in found or alias in CK_SKIP:
+                continue
+            found[alias] = clean(c.get('name') or '')
+            if c.get('children') and depth < 3:
+                walk(alias, depth + 1)
+
+    for top in CK_TOPS:
+        walk(top)
+    return list(found) or [a for a in CK_FALLBACK if a not in CK_SKIP]
 
 
 def ck_list(alias):
@@ -801,9 +834,11 @@ def ck_article(url):
 
 
 def crawl_cankao(date):
-    """参考消息网：多频道合并，按发布日期过滤，正文并发抓取"""
+    """参考消息网：全频道合并，按发布日期过滤，正文并发抓取"""
+    aliases = ck_channels()
+    logger.info('参考消息：发现 %s 个频道', len(aliases))
     seen, items = set(), []
-    for alias in CK_CHANNELS:
+    for alias in aliases:
         for it in ck_list(alias):
             if not it['time'].startswith(date) or it['url'] in seen:
                 continue
