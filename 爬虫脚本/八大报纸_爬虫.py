@@ -15,22 +15,28 @@
 另含《求是》（半月刊，非每日更新）:
     https://www.qstheory.cn/  —— 每日只做增量检查，无新期次时不写盘
 
+另含新华社系《参考消息》（每日，网络版）:
+    https://ckxxapp.ckxx.net/  —— 多频道列表 JSON + 正文内嵌 contentTxt，含全文本
+
 存储结构:
     数据/八大报纸/人民日报/2026/2026-10-27.csv     # 每报每日一张表
-    数据/八大报纸/当日汇总/2026-10-27.csv           # 八报合并表（默认生成，可用 --no-combine 关闭）
-    数据/八大报纸/求是/2026/2026-11-14.csv          # 按月按出版日期落盘，一期一表
+    数据/八大报纸/参考消息/2026/2026-12-01.csv      # 每日一表，版面名称=频道
+    数据/八大报纸/当日汇总/2026-10-27.csv           # 合并表（默认生成，可用 --no-combine 关闭）
+    数据/八大报纸/求是/2026/2026-11-14.csv          # 按出版日期落盘，一期一表
     数据/八大报纸/运行日志.txt                      # 1MB 轮转，最多保留 2 份
 
 字段: 报纸 / 发布日期 / 版面序号 / 版面名称 / 标题 / 副标题 / 作者 / 来源 / 摘要 / 正文 / 字数 / 链接 / 采集时间
 
 用法:
-    python 八大报纸_爬虫.py                          # 抓今天全部八报 + 求是增量，并生成当日汇总
+    python 八大报纸_爬虫.py                          # 八报 + 求是增量 + 参考消息，生成当日汇总
     python 八大报纸_爬虫.py --papers 人民日报,经济日报
     python 八大报纸_爬虫.py --papers 求是             # 只跑求是增量检查
+    python 八大报纸_爬虫.py --papers 参考消息          # 只跑参考消息
     python 八大报纸_爬虫.py --date 2026-10-27
-    python 八大报纸_爬虫.py --no-body                # 只抓标题与版面，不抓正文（快，同时跳过求是）
+    python 八大报纸_爬虫.py --no-body                # 只抓标题与版面（快，同时跳过求是/参考消息）
     python 八大报纸_爬虫.py --no-combine             # 只写分表，不生成当日汇总
     python 八大报纸_爬虫.py --no-qiushi              # 跳过求是
+    python 八大报纸_爬虫.py --no-xinhua              # 跳过参考消息
     python 八大报纸_爬虫.py --jobs 8                 # 正文并发数
     python 八大报纸_爬虫.py --combine-only --date 2026-10-27   # 仅重建当日汇总表
 
@@ -732,6 +738,112 @@ def run_qiushi(date, fetch_body=True, refresh=False):
     return fetched, total
 
 
+# ---------------------------------------------------------------- 新华社系：参考消息
+CK_BASE = 'https://ckxxapp.ckxx.net'
+# 参考消息网当前仍在更新的频道（其余频道长期停更，命中为空即自动跳过）
+CK_CHANNELS = ['cankaodygz', 'news', 'china', 'guoji', 'rck', 'gd', 'kjyy',
+               'whly', 'df', 'wenyu', '666', 'mzpp', 'ym', 'photo', 'tyjk', 'zk']
+
+
+def ck_list(alias):
+    """频道静态列表 -> [{url, title, time, channel}]"""
+    try:
+        raw = fetch(f'{CK_BASE}/json/channel/{alias}/list.json')
+        data = json.loads(raw) if raw else {}
+    except Exception:
+        return []
+    out = []
+    for it in data.get('list') or []:
+        d = it.get('data') or {}
+        url = d.get('url') or ''
+        stamp = d.get('publishTime') or d.get('lastpublishTime') or d.get('createtime') or ''
+        if not url or not stamp:
+            continue
+        out.append({'url': url,
+                    'title': clean(d.get('title') or d.get('name') or ''),
+                    'time': stamp,
+                    'channel': clean(d.get('channelName') or '')})
+    return out
+
+
+def ck_article(url):
+    """文章页：正文内嵌在 var contentTxt 中，标题/来源在 DOM 中"""
+    html = fetch(url)
+    if not html:
+        return {}
+    soup = BeautifulSoup(html, 'html.parser')
+    title = ''
+    node = soup.select_one('.article-title')
+    if node:
+        title = clean(node.get_text())
+    if not title:
+        og = soup.find('meta', property='og:title')
+        title = clean(og.get('content')) if og else ''
+
+    body = ''
+    m = re.search(r'var contentTxt\s*=\s*"(.*?)";', html, re.S)
+    if m:
+        try:
+            raw = json.loads('"' + m.group(1) + '"')
+        except Exception:
+            raw = m.group(1).replace('\\"', '"')
+        body = clean_body(BeautifulSoup(raw, 'html.parser').get_text('\n', strip=True))
+
+    source = ''
+    text = clean(soup.get_text(' ', strip=True))
+    mm = re.search(r'(\S+?)\s+\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}', text)
+    if mm:
+        cand = mm.group(1)
+        # 排除把标题当来源的情况
+        if cand and cand != title and len(cand) <= 14:
+            source = cand
+    return {'标题': title, '正文': body, '来源': source}
+
+
+def crawl_cankao(date):
+    """参考消息网：多频道合并，按发布日期过滤，正文并发抓取"""
+    seen, items = set(), []
+    for alias in CK_CHANNELS:
+        for it in ck_list(alias):
+            if not it['time'].startswith(date) or it['url'] in seen:
+                continue
+            seen.add(it['url'])
+            items.append(it)
+    logger.info('参考消息：%s 命中 %s 篇', date, len(items))
+    if not items:
+        return []
+
+    records = []
+    with ThreadPoolExecutor(max_workers=JOBS) as pool:
+        futures = {pool.submit(ck_article, it['url']): it for it in items}
+        for fut in as_completed(futures):
+            it = futures[fut]
+            try:
+                detail = fut.result() or {}
+            except Exception as exc:
+                logger.warning('参考消息正文解析失败 %s: %s', it['url'], exc)
+                detail = {}
+            body = clean_body(detail.get('正文') or '')
+            records.append({
+                '报纸': '参考消息',
+                '发布日期': date,
+                '版面序号': '',
+                '版面名称': it['channel'],
+                '标题': clean(detail.get('标题')) or it['title'],
+                '副标题': '',
+                '作者': '',
+                '来源': clean(detail.get('来源')) or '参考消息',
+                '摘要': body[:150],
+                '正文': body,
+                '字数': len(body),
+                '链接': it['url'],
+                '采集时间': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            })
+    records.sort(key=lambda r: (r['版面名称'], r['标题']))
+    logger.info('参考消息：正文完成 %s 篇', len(records))
+    return records
+
+
 def build(paper, date, page, art, detail):
     body = clean_body(detail.get('正文') or '')
     title = clean(detail.get('标题')) or art.get('标题', '')
@@ -812,7 +924,7 @@ def combine_day(date):
     """把当日各报 CSV 合并为一张表（求是仅在其出版日出现）"""
     rows = []
     if os.path.isdir(OUT_DIR):
-        for paper in PAPERS + ['求是']:
+        for paper in PAPERS + ['求是', '参考消息']:
             path = os.path.join(OUT_DIR, paper, date[:4], f'{date}.csv')
             if os.path.exists(path):
                 with open(path, 'r', encoding='utf-8-sig', newline='') as f:
@@ -846,7 +958,8 @@ CRAWLERS = {
 }
 PAPERS = list(CRAWLERS)
 PERIODICALS = ['求是']
-TARGETS = PAPERS + PERIODICALS
+XINHUA = ['参考消息']
+TARGETS = PAPERS + PERIODICALS + XINHUA
 
 JOBS = 6
 FETCH_BODY = True
@@ -873,13 +986,27 @@ def run(date, papers, combine=False):
     qiushi = None
     if '求是' in papers:
         qiushi = run_qiushi(date, fetch_body=FETCH_BODY, refresh=QIUSHI_REFRESH)
+    xinhua = None
+    if '参考消息' in papers:
+        if FETCH_BODY:
+            try:
+                recs = crawl_cankao(date)
+            except Exception as exc:
+                logger.exception('参考消息 抓取失败: %s', exc)
+                recs = []
+        else:
+            recs = []
+            logger.info('参考消息：--no-body 模式跳过')
+        total = save_records('参考消息', date, recs)
+        xinhua = (len(recs), total)
+        logger.info('参考消息 完成：新增 %s 条，当日累计 %s 条', len(recs), total)
     count = sum(total for _, total in result.values())
     if combine:
         count, out = combine_day(date)
         logger.info('当日汇总 %s 条 -> %s', count, out)
     cost = (datetime.now() - started).total_seconds()
     logger.info('全部完成：%.1f 秒', cost)
-    return result, count, qiushi
+    return result, count, qiushi, xinhua
 
 
 def run_titles_only(paper, date):
@@ -949,6 +1076,7 @@ def main():
     parser.add_argument('--combine-only', action='store_true', help='仅重建当日汇总表')
     parser.add_argument('--no-qiushi', action='store_true', help='跳过《求是》增量检查')
     parser.add_argument('--qiushi-refresh', action='store_true', help='重抓《求是》本年度全部已出版期次（解析规则变更时用）')
+    parser.add_argument('--no-xinhua', action='store_true', help='跳过新华社系（参考消息）')
     args = parser.parse_args()
 
     JOBS = max(1, args.jobs)
@@ -968,11 +1096,13 @@ def main():
     papers = [p.strip() for p in args.papers.split(',') if p.strip()] or list(TARGETS)
     if args.no_qiushi:
         papers = [p for p in papers if p != '求是']
-    unknown = [p for p in papers if p not in CRAWLERS and p not in PERIODICALS]
+    if args.no_xinhua:
+        papers = [p for p in papers if p != '参考消息']
+    unknown = [p for p in papers if p not in CRAWLERS and p not in PERIODICALS and p not in XINHUA]
     if unknown:
         parser.error('未知报纸: ' + '、'.join(unknown))
 
-    result, count, qiushi = run(date, papers, combine=args.combine)
+    result, count, qiushi, xinhua = run(date, papers, combine=args.combine)
 
     print('\n' + '=' * 46)
     print(f'{date} 八大报纸抓取结果')
@@ -985,6 +1115,9 @@ def main():
             print(f'{"求是":<8} 新增 {len(issues)} 期（{",".join(i["期次"] for i in issues)}）  {articles:>4} 篇')
         else:
             print(f'{"求是":<8} 无新期次')
+    if xinhua is not None:
+        new, total = xinhua
+        print(f'{"参考消息":<8} 本次 {new:>4} 条   当日累计 {total:>4} 条')
     print('-' * 46)
     print(f'当日合计 {count} 条（按报纸分表存储）')
     if args.combine:
