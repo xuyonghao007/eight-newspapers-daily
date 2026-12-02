@@ -19,6 +19,10 @@
     https://www.cankaoxiaoxi.com/  —— 运行时递归发现版面频道（约 39 个），
     取各频道 list.json 按日期过滤，正文取自文章页内嵌 contentTxt；纯视频频道不纳入
 
+另含中国政府网「政策解读」子模块（独立脚本 政策解读_爬虫.py，由本脚本按日期调用）:
+    https://www.gov.cn/zhengce/jiedu/index.htm  —— 列表取自 ZCJD_QZ.json，正文取自 #UCAP-CONTENT
+    落盘: 数据/政策解读/2026/2026-12-02.csv（独立目录，不并入当日汇总）
+
 存储结构:
     数据/八大报纸/人民日报/2026/2026-10-27.csv     # 每报每日一张表
     数据/八大报纸/参考消息/2026/2026-12-01.csv      # 每日一表，版面名称=频道
@@ -38,6 +42,7 @@
     python 八大报纸_爬虫.py --no-combine             # 只写分表，不生成当日汇总
     python 八大报纸_爬虫.py --no-qiushi              # 跳过求是
     python 八大报纸_爬虫.py --no-xinhua              # 跳过参考消息
+    python 八大报纸_爬虫.py --no-zhengce             # 跳过政策解读
     python 八大报纸_爬虫.py --jobs 8                 # 正文并发数
     python 八大报纸_爬虫.py --combine-only --date 2026-10-27   # 仅重建当日汇总表
 
@@ -55,6 +60,8 @@ import json
 import logging
 import os
 import re
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -879,6 +886,27 @@ def crawl_cankao(date):
     return records
 
 
+def run_zhengce(date):
+    """调用政策解读子模块（独立脚本），只抓指定日期的新增条目"""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), '政策解读_爬虫.py')
+    if not os.path.exists(script):
+        logger.warning('政策解读子模块缺失：%s', script)
+        return None
+    try:
+        proc = subprocess.run(
+            [sys.executable, script, '--date', date, '--jobs', str(JOBS)],
+            capture_output=True, text=True, encoding='utf-8', errors='ignore', timeout=1800)
+        for line in (proc.stdout or '').strip().splitlines()[-3:]:
+            logger.info('政策解读 | %s', line)
+        if proc.returncode != 0:
+            logger.warning('政策解读子模块退出码 %s：%s', proc.returncode, (proc.stderr or '')[-300:])
+            return False
+        return True
+    except Exception as exc:
+        logger.exception('政策解读子模块调用失败: %s', exc)
+        return False
+
+
 def build(paper, date, page, art, detail):
     body = clean_body(detail.get('正文') or '')
     title = clean(detail.get('标题')) or art.get('标题', '')
@@ -994,7 +1022,8 @@ CRAWLERS = {
 PAPERS = list(CRAWLERS)
 PERIODICALS = ['求是']
 XINHUA = ['参考消息']
-TARGETS = PAPERS + PERIODICALS + XINHUA
+POLICY = ['政策解读']
+TARGETS = PAPERS + PERIODICALS + XINHUA + POLICY
 
 JOBS = 6
 FETCH_BODY = True
@@ -1035,13 +1064,16 @@ def run(date, papers, combine=False):
         total = save_records('参考消息', date, recs)
         xinhua = (len(recs), total)
         logger.info('参考消息 完成：新增 %s 条，当日累计 %s 条', len(recs), total)
+    zhengce = None
+    if '政策解读' in papers:
+        zhengce = run_zhengce(date)
     count = sum(total for _, total in result.values())
     if combine:
         count, out = combine_day(date)
         logger.info('当日汇总 %s 条 -> %s', count, out)
     cost = (datetime.now() - started).total_seconds()
     logger.info('全部完成：%.1f 秒', cost)
-    return result, count, qiushi, xinhua
+    return result, count, qiushi, xinhua, zhengce
 
 
 def run_titles_only(paper, date):
@@ -1112,6 +1144,7 @@ def main():
     parser.add_argument('--no-qiushi', action='store_true', help='跳过《求是》增量检查')
     parser.add_argument('--qiushi-refresh', action='store_true', help='重抓《求是》本年度全部已出版期次（解析规则变更时用）')
     parser.add_argument('--no-xinhua', action='store_true', help='跳过新华社系（参考消息）')
+    parser.add_argument('--no-zhengce', action='store_true', help='跳过政策解读子模块')
     args = parser.parse_args()
 
     JOBS = max(1, args.jobs)
@@ -1133,11 +1166,14 @@ def main():
         papers = [p for p in papers if p != '求是']
     if args.no_xinhua:
         papers = [p for p in papers if p != '参考消息']
-    unknown = [p for p in papers if p not in CRAWLERS and p not in PERIODICALS and p not in XINHUA]
+    if args.no_zhengce:
+        papers = [p for p in papers if p != '政策解读']
+    unknown = [p for p in papers if p not in CRAWLERS and p not in PERIODICALS
+               and p not in XINHUA and p not in POLICY]
     if unknown:
         parser.error('未知报纸: ' + '、'.join(unknown))
 
-    result, count, qiushi, xinhua = run(date, papers, combine=args.combine)
+    result, count, qiushi, xinhua, zhengce = run(date, papers, combine=args.combine)
 
     print('\n' + '=' * 46)
     print(f'{date} 八大报纸抓取结果')
@@ -1153,6 +1189,8 @@ def main():
     if xinhua is not None:
         new, total = xinhua
         print(f'{"参考消息":<8} 本次 {new:>4} 条   当日累计 {total:>4} 条')
+    if zhengce is not None:
+        print(f'{"政策解读":<8} {"已同步" if zhengce else "同步失败"}  ->  数据/政策解读/')
     print('-' * 46)
     print(f'当日合计 {count} 条（按报纸分表存储）')
     if args.combine:
