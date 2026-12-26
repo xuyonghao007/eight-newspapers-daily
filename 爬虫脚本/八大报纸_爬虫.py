@@ -113,7 +113,15 @@ _THREAD_LOCAL = threading.local()
 _HOST_LOCK = threading.Lock()
 _HOST_NEXT = {}
 # 站点级最小请求间隔（秒）：工人日报站点对高频请求会返回 403 拦截页
-HOST_INTERVAL = {'www.workercn.cn': 0.6}
+HOST_INTERVAL = {'www.workercn.cn': float(os.environ.get('EIGHT_PAPERS_GRRB_INTERVAL', '0.8'))}
+# 站点级代理：工人日报对本机出口 IP 长期返回 403，可用 EIGHT_PAPERS_PROXY 指定代理绕过
+PROXY_HOSTS = {'www.workercn.cn': os.environ.get('EIGHT_PAPERS_PROXY', '')}
+
+
+def _proxy_for(url):
+    host = re.sub(r'^https?://([^/:]+).*$', r'\1', url)
+    p = PROXY_HOSTS.get(host)
+    return {'http': p, 'https': p} if p else None
 
 
 def _throttle(url):
@@ -141,12 +149,15 @@ def _session():
     return s
 
 
-def fetch(url, retries=3, timeout=30, referer=None):
+def fetch(url, retries=3, timeout=30, referer=None, with_status=False):
     headers = {'Referer': referer} if referer else None
+    status = None
     for attempt in range(retries):
         _throttle(url)
         try:
-            resp = _session().get(url, headers=headers, timeout=timeout)
+            resp = _session().get(url, headers=headers, timeout=timeout,
+                                  proxies=_proxy_for(url))
+            status = resp.status_code
             if resp.status_code == 200:
                 m = re.search(rb'charset=["\']?([\w-]+)', resp.content[:3000])
                 enc = m.group(1).decode('ascii', 'ignore').lower() if m else 'utf-8'
@@ -162,12 +173,12 @@ def fetch(url, retries=3, timeout=30, referer=None):
                     sc = _cjk_score(t)
                     if sc > best_score:
                         best_text, best_score = t, sc
-                return best_text
+                return (best_text, status) if with_status else best_text
             logger.debug('HTTP %s: %s', resp.status_code, url)
         except Exception as exc:
             logger.debug('请求失败(%s/%s): %s - %s', attempt + 1, retries, url, exc)
             time.sleep(1.0 * (attempt + 1))
-    return None
+    return (None, status) if with_status else None
 
 
 def fetch_json(url, referer=None):
@@ -726,15 +737,15 @@ def crawl_grrb(date):
     tasks, seen, num = [], set(), 1
     while num <= 32:
         page_url = base + f'{num}/page.html'
-        html = fetch(page_url)
+        html, status = fetch(page_url, with_status=True)
         if not html and num == 1:
-            # 首版为空多半是被站点限流，退避后重试，避免整天漏抓
-            for _ in range(3):
-                logger.warning('%s %s 首版为空，120 秒后重试（疑似限流）', paper, date)
-                time.sleep(120)
-                html = fetch(page_url)
-                if html:
+            # 首版为空：404 为当天无报纸（停刊），其余多为 403/503 限流，短暂退避重试
+            for _ in range(4):
+                if status == 404 or html:
                     break
+                logger.warning('%s %s 首版为空(HTTP %s)，30 秒后重试', paper, date, status)
+                time.sleep(30)
+                html, status = fetch(page_url, with_status=True)
         if not html:
             break
         soup = BeautifulSoup(html, 'lxml')

@@ -74,7 +74,7 @@ def dates(start, end):
         d0 += timedelta(days=1)
 
 
-def tasks_for(papers, start, end):
+def tasks_for(papers, start, end, recent_first=False):
     per = {}
     for p in papers:
         st = HIST_START.get(p)
@@ -86,6 +86,8 @@ def tasks_for(papers, start, end):
             log('跳过 %s：起点 %s 晚于结束日', p, s)
             continue
         per[p] = [d for d in dates(s, end) if not m.filled(p, d)]
+        if recent_first:
+            per[p].reverse()
     # 按日期轮转交错，让并发 worker 分散到不同报纸，避免集中压单一站点
     out, i = [], 0
     while True:
@@ -157,6 +159,7 @@ def main():
     ap.add_argument('--workers', type=int, default=6, help='「报纸-日期」并发数')
     ap.add_argument('--jobs', type=int, default=6, help='单日报纸内的正文并发数')
     ap.add_argument('--report', action='store_true', help='只输出覆盖率报表')
+    ap.add_argument('--recent-first', action='store_true', help='按日期从新到旧抓取')
     args = ap.parse_args()
 
     papers = [p.strip() for p in args.papers.split(',') if p.strip()]
@@ -169,7 +172,7 @@ def main():
         return 0
 
     m.JOBS = max(1, args.jobs)
-    todo = tasks_for(papers, args.start, args.end)
+    todo = tasks_for(papers, args.start, args.end, args.recent_first)
     if not todo:
         log('无待抓任务（全部已入库）')
         report(papers, args.start, args.end)
