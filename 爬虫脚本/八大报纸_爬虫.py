@@ -98,6 +98,13 @@ logger.addHandler(_fh)
 
 
 # ---------------------------------------------------------------- 基础工具
+COMMON_CJK = set('的一是了我不人在他有这个上们来到时大地为子中你说生国年着就那和要她出也得里后自以会家可下而过天去能对小多然于心学么之都好看起发当没成只如事把还用第样道想作种开美总从无情己面最女但现前些所同日手又行意动方期它头经长儿回位分爱老因很给名法间斯知世什两次使身者被高已亲其进此话常与活正感')
+
+
+def _cjk_score(text):
+    return sum(1 for ch in text if ch in COMMON_CJK)
+
+
 def fetch(url, retries=3, timeout=30, referer=None):
     headers = dict(HEADERS)
     if referer:
@@ -110,7 +117,17 @@ def fetch(url, retries=3, timeout=30, referer=None):
                 enc = m.group(1).decode('ascii', 'ignore').lower() if m else 'utf-8'
                 if enc in ('gb2312', 'gbk'):
                     enc = 'gb18030'
-                return resp.content.decode(enc, errors='replace')
+                # 旧版页面常见「声明编码与实际不符」，用两种编码分别解码后按常用字命中数择优
+                best_text, best_score = None, -1
+                for e in (enc, 'utf-8', 'gb18030'):
+                    try:
+                        t = resp.content.decode(e)
+                    except Exception:
+                        t = resp.content.decode(e if e != 'utf-8' else 'utf-8', errors='replace')
+                    sc = _cjk_score(t)
+                    if sc > best_score:
+                        best_text, best_score = t, sc
+                return best_text
             logger.debug('HTTP %s: %s', resp.status_code, url)
         except Exception as exc:
             logger.debug('请求失败(%s/%s): %s - %s', attempt + 1, retries, url, exc)
@@ -231,6 +248,81 @@ def articles_on_node(node_url, date, content_re=r'/(?:content|con)/\d{6}/\d{2}/c
         seen.add(url)
         items.append({'标题': title, '链接': url})
     return items
+
+
+# ---------------------------------------------------------------- 旧版数字报（2021-2024）
+# 版面页 nbs.D110000{code}_NN.htm，文章 nw.D110000{code}_YYYYMMDD_i-NN.htm，正文在 #ozoom
+LEGACY = {
+    '人民日报': ('http://paper.people.com.cn/rmrb/html/{y}-{m}/{d}/', 'renmrb'),
+    '光明日报': ('https://epaper.gmw.cn/gmrb/html/{y}-{m}/{d}/', 'gmrb'),
+    '中国青年报': ('http://zqb.cyol.com/html/{y}-{m}/{d}/', 'zgqnb'),
+}
+
+
+def legacy_pages(paper, date, max_page=32):
+    """逐版探测旧版版面页，返回 [{'序号','名称','url'}]"""
+    tpl, code = LEGACY[paper]
+    y, m, d = date.split('-')
+    base = tpl.format(y=y, m=m, d=d)
+    pages = []
+    for n in range(1, max_page + 1):
+        url = f'{base}nbs.D110000{code}_{n:02d}.htm'
+        html = fetch(url, retries=2)
+        if not html:
+            if n > 1:
+                break
+            continue
+        soup = BeautifulSoup(html, 'lxml')
+        title = clean(soup.title.get_text()) if soup.title else ''
+        m2 = re.search(r'第\s*0?(\d+)\s*版[:：]\s*([^_\-|]+)', title)
+        if not m2:
+            m2 = re.search(r'0?(\d+)\s*版[:：]\s*([^_\-|]+)', title)
+        name = clean(m2.group(2)) if m2 else ''
+        pages.append({'序号': f'{n:02d}', '名称': name, 'url': url})
+        time.sleep(0.15)
+    return pages
+
+
+def legacy_articles(page_url, paper, date):
+    """旧版版面页里的文章链接（nw.D110000code_YYYYMMDD_i-NN.htm）"""
+    html = fetch(page_url)
+    if not html:
+        return []
+    _, code = LEGACY[paper]
+    ymd = date.replace('-', '')
+    items, seen = [], set()
+    for m in re.finditer(r'href="([^"]*nw\.D110000%s_%s_(\d+)-\d+\.htm)"' % (code, ymd), html):
+        url = urljoin(page_url, m.group(1))
+        if url in seen:
+            continue
+        seen.add(url)
+        items.append({'标题': '', '链接': url, '序': int(m.group(2))})
+    items.sort(key=lambda x: x['序'])
+    return items
+
+
+def parse_legacy(url):
+    """旧版文章页：#ozoom / #articleContent，h1 标题，h2 副标题"""
+    html = fetch(url)
+    if not html:
+        return {}
+    soup = BeautifulSoup(html, 'lxml')
+    h1 = soup.select_one('h1')
+    h2 = soup.select_one('h2')
+    body = paragraphs(soup.select_one('#ozoom')) or paragraphs(soup.select_one('#articleContent'))
+    title = clean(h1.get_text()) if h1 else ''
+    if not title and soup.title:
+        title = re.split(r'[-_]', clean(soup.title.get_text()))[0]
+    text = clean(soup.get_text(' ', strip=True))
+    edition, author = '', ''
+    m = re.search(r'第\s*0?(\d+)\s*版', text)
+    if m:
+        edition = f'{int(m.group(1)):02d}'
+    m = re.search(r'(?:本报记者|记者)\s*([\u4e00-\u9fa5]{2,4}(?:\s*[\u4e00-\u9fa5]{2,4})?)', text)
+    if m:
+        author = clean(m.group(1))
+    return {'标题': title, '副标题': clean(h2.get_text()) if h2 else '',
+            '作者': author, '正文': body, '版面序号': edition}
 
 
 # ---------------------------------------------------------------- 各报正文解析
@@ -402,7 +494,10 @@ def crawl_people(date):
     pages = parse_layout_pages(base + 'pc/layout/index.html', date)
     if not pages:
         pages = probe_pages(node_tpl, date)
-    return collect_pc(pages, date, parse_people, '人民日报')
+    recs = collect_pc(pages, date, parse_people, '人民日报') if pages else []
+    if not recs:
+        recs = collect_legacy('人民日报', date)
+    return recs
 
 
 def crawl_gmrb(date):
@@ -411,7 +506,10 @@ def crawl_gmrb(date):
     pages = parse_layout_pages(base + 'html/layout/index.html', date)
     if not pages:
         pages = probe_pages(node_tpl, date, title_re=r'第\s*(\d+)\s*版[:：]\s*([^_|]+)')
-    return collect_pc(pages, date, parse_gmrb, '光明日报')
+    recs = collect_pc(pages, date, parse_gmrb, '光明日报') if pages else []
+    if not recs:
+        recs = collect_legacy('光明日报', date)
+    return recs
 
 
 def crawl_zqb(date):
@@ -420,7 +518,10 @@ def crawl_zqb(date):
     pages = parse_layout_pages(base + 'pc/layout/index.html', date)
     if not pages:
         pages = probe_pages(node_tpl, date)
-    return collect_pc(pages, date, parse_zqb, '中国青年报')
+    recs = collect_pc(pages, date, parse_zqb, '中国青年报') if pages else []
+    if not recs:
+        recs = collect_legacy('中国青年报', date)
+    return recs
 
 
 def crawl_ce(date):
@@ -463,6 +564,36 @@ def collect_pc(pages, date, parser, paper):
                 logger.warning('%s 正文解析失败 %s: %s', paper, art['链接'], exc)
                 detail = {}
             records.append(build(paper, date, page, art, detail))
+    return records
+
+
+def collect_legacy(paper, date):
+    """旧版流程：逐版取文章链接 -> 抓正文"""
+    pages = legacy_pages(paper, date)
+    if not pages:
+        return []
+    tasks = []
+    for page in pages:
+        for art in legacy_articles(page['url'], paper, date):
+            tasks.append((page, art))
+    logger.info('%s %s 旧版版面 %s 个，待抓正文 %s 条', paper, date, len(pages), len(tasks))
+    if not tasks:
+        return []
+    records = []
+    with ThreadPoolExecutor(max_workers=JOBS) as pool:
+        futures = {pool.submit(parse_legacy, art['链接']): (page, art) for page, art in tasks}
+        for fut in as_completed(futures):
+            page, art = futures[fut]
+            try:
+                detail = fut.result() or {}
+            except Exception as exc:
+                logger.warning('%s 旧版正文解析失败 %s: %s', paper, art['链接'], exc)
+                detail = {}
+            rec = build(paper, date, page, art, detail)
+            if not rec.get('版面序号'):
+                rec['版面序号'] = page['序号']
+            records.append(rec)
+    records.sort(key=lambda r: (r.get('版面序号') or '', r.get('标题') or ''))
     return records
 
 
