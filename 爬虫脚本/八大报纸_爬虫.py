@@ -99,19 +99,34 @@ logger.addHandler(_fh)
 
 # ---------------------------------------------------------------- 基础工具
 COMMON_CJK = set('的一是了我不人在他有这个上们来到时大地为子中你说生国年着就那和要她出也得里后自以会家可下而过天去能对小多然于心学么之都好看起发当没成只如事把还用第样道想作种开美总从无情己面最女但现前些所同日手又行意动方期它头经长儿回位分爱老因很给名法间斯知世什两次使身者被高已亲其进此话常与活正感')
+_CJK_CLASS = re.compile('[' + ''.join(sorted(COMMON_CJK)) + ']')
+_SCORE_SAMPLE = 20000
 
 
 def _cjk_score(text):
-    return sum(1 for ch in text if ch in COMMON_CJK)
+    """常用字命中数（仅取前 2 万字采样，正则 C 实现，避免多线程下 GIL 争用）"""
+    return len(_CJK_CLASS.findall(text[:_SCORE_SAMPLE]))
+
+
+
+_THREAD_LOCAL = threading.local()
+
+
+def _session():
+    """每线程复用一个 Session，复用 TCP/TLS 连接，降低并发抓取开销"""
+    s = getattr(_THREAD_LOCAL, 'session', None)
+    if s is None:
+        s = requests.Session()
+        s.headers.update(HEADERS)
+        _THREAD_LOCAL.session = s
+    return s
 
 
 def fetch(url, retries=3, timeout=30, referer=None):
-    headers = dict(HEADERS)
-    if referer:
-        headers['Referer'] = referer
+    headers = {'Referer': referer} if referer else None
     for attempt in range(retries):
         try:
-            resp = requests.get(url, headers=headers, timeout=timeout)
+            resp = _session().get(url, headers=headers, timeout=timeout)
             if resp.status_code == 200:
                 m = re.search(rb'charset=["\']?([\w-]+)', resp.content[:3000])
                 enc = m.group(1).decode('ascii', 'ignore').lower() if m else 'utf-8'
