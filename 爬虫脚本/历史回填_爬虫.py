@@ -18,7 +18,7 @@
     光明日报 / 中国青年报 / 经济日报 / 新华日报 / 工人日报   2021-01 起可用
     人民日报                                              2023-01 起（2021-2022 站点返回 403）
     解放日报                                              2024-12 起（更早无 navi.json）
-    解放军报                                              历史版面接口已下线，无法回填
+    解放军报                                              数字报接口仅保留 2026-01-01 之后，更早历史不可得
 """
 import os
 import sys
@@ -45,9 +45,9 @@ HIST_START = {
     '光明日报': '2021-01-01',
     '中国青年报': '2021-01-01',
     '经济日报': '2021-01-01',
-    '解放日报': '2024-12-25',
+    '解放日报': '2024-12-20',
     '新华日报': '2021-01-01',
-    '解放军报': None,
+    '解放军报': '2026-01-01',   # 该报数字报接口只保留 2026 年起数据
     '工人日报': '2021-01-01',
 }
 
@@ -108,12 +108,14 @@ def work(paper, d):
     except Exception as exc:
         log('%s %s 失败：%s', paper, d, str(exc)[:80])
         return 0
+    t1 = time.time()
     n = m.save_records(paper, d, recs) if recs else 0
+    t2 = time.time()
     with _lock:
         _done['n'] += 1
         _done['art'] += n
     if n:
-        log('%s %s  %s 条  %.1fs', paper, d, n, time.time() - t0)
+        log('%s %s  %s 条  抓%.1fs 存%.1fs', paper, d, n, t1 - t0, t2 - t1)
     return n
 
 
