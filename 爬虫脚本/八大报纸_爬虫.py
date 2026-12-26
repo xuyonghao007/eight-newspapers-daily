@@ -110,6 +110,25 @@ def _cjk_score(text):
 
 
 _THREAD_LOCAL = threading.local()
+_HOST_LOCK = threading.Lock()
+_HOST_NEXT = {}
+# 站点级最小请求间隔（秒）：工人日报站点对高频请求会返回 403 拦截页
+HOST_INTERVAL = {'www.workercn.cn': 0.6}
+
+
+def _throttle(url):
+    host = re.sub(r'^https?://([^/:]+).*$', r'\1', url)
+    iv = HOST_INTERVAL.get(host)
+    if not iv:
+        return
+    with _HOST_LOCK:
+        now = time.time()
+        nxt = _HOST_NEXT.get(host, 0)
+        _HOST_NEXT[host] = max(now, nxt) + iv
+        wait = max(0.0, nxt - now)
+    if wait:
+        time.sleep(wait)
+
 
 
 def _session():
@@ -125,6 +144,7 @@ def _session():
 def fetch(url, retries=3, timeout=30, referer=None):
     headers = {'Referer': referer} if referer else None
     for attempt in range(retries):
+        _throttle(url)
         try:
             resp = _session().get(url, headers=headers, timeout=timeout)
             if resp.status_code == 200:
@@ -707,6 +727,14 @@ def crawl_grrb(date):
     while num <= 32:
         page_url = base + f'{num}/page.html'
         html = fetch(page_url)
+        if not html and num == 1:
+            # 首版为空多半是被站点限流，退避后重试，避免整天漏抓
+            for _ in range(3):
+                logger.warning('%s %s 首版为空，120 秒后重试（疑似限流）', paper, date)
+                time.sleep(120)
+                html = fetch(page_url)
+                if html:
+                    break
         if not html:
             break
         soup = BeautifulSoup(html, 'lxml')
