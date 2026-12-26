@@ -205,15 +205,15 @@ def parse_layout_pages(layout_url, date):
 
 
 def probe_pages(node_tpl, date, max_pages=32, zero_pad=True, title_re=r'第\s*(\d+)\s*版[:：]\s*([^_|]+)'):
-    """非当日回溯：按 node 模板顺序探测版面，连续 3 个缺失即停止"""
+    """非当日回溯：按 node 模板顺序探测版面，连续 2 个缺失即停止"""
     pages, miss = [], 0
     for num in range(1, max_pages + 1):
         url = node_tpl.format(ym=ym_of(date), dd=dd_of(date),
                               n=(f'{num:02d}' if zero_pad else str(num)))
-        html = fetch(url)
+        html = fetch(url, retries=1)
         if not html:
             miss += 1
-            if miss >= 3:
+            if miss >= 2:
                 break
             continue
         miss = 0
@@ -258,29 +258,34 @@ LEGACY = {
     '中国青年报': ('http://zqb.cyol.com/html/{y}-{m}/{d}/', 'zgqnb'),
 }
 
+# 该日期之前站点只有旧版页面，先走旧版可省去新版探测的无效请求
+LEGACY_FIRST_UNTIL = {'人民日报': '2024-12-31', '光明日报': '2024-12-31', '中国青年报': '2024-12-31'}
 
-def legacy_pages(paper, date, max_page=32):
-    """逐版探测旧版版面页，返回 [{'序号','名称','url'}]"""
+
+def legacy_pages(paper, date, max_page=28):
+    """并发探测旧版版面页，返回 [{'序号','名称','url'}]"""
     tpl, code = LEGACY[paper]
     y, m, d = date.split('-')
     base = tpl.format(y=y, m=m, d=d)
-    pages = []
-    for n in range(1, max_page + 1):
-        url = f'{base}nbs.D110000{code}_{n:02d}.htm'
-        html = fetch(url, retries=2)
+    urls = {n: f'{base}nbs.D110000{code}_{n:02d}.htm' for n in range(1, max_page + 1)}
+
+    def probe(n):
+        html = fetch(urls[n], retries=2)
         if not html:
-            if n > 1:
-                break
-            continue
+            return n, None
         soup = BeautifulSoup(html, 'lxml')
         title = clean(soup.title.get_text()) if soup.title else ''
         m2 = re.search(r'第\s*0?(\d+)\s*版[:：]\s*([^_\-|]+)', title)
         if not m2:
             m2 = re.search(r'0?(\d+)\s*版[:：]\s*([^_\-|]+)', title)
-        name = clean(m2.group(2)) if m2 else ''
-        pages.append({'序号': f'{n:02d}', '名称': name, 'url': url})
-        time.sleep(0.15)
-    return pages
+        return n, clean(m2.group(2)) if m2 else ''
+
+    found = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for n, name in pool.map(probe, urls):
+            if name is not None:
+                found[n] = name
+    return [{'序号': f'{n:02d}', '名称': found[n], 'url': urls[n]} for n in sorted(found)]
 
 
 def legacy_articles(page_url, paper, date):
@@ -490,6 +495,10 @@ def parse_grrb(url):
 # ---------------------------------------------------------------- 各报适配器
 def crawl_people(date):
     base = 'http://paper.people.com.cn/rmrb/'
+    if date <= LEGACY_FIRST_UNTIL['人民日报']:
+        recs = collect_legacy('人民日报', date)
+        if recs:
+            return recs
     node_tpl = base + 'pc/layout/{ym}/{dd}/node_{n}.html'
     pages = parse_layout_pages(base + 'pc/layout/index.html', date)
     if not pages:
@@ -502,6 +511,10 @@ def crawl_people(date):
 
 def crawl_gmrb(date):
     base = 'https://epaper.gmw.cn/gmrb/'
+    if date <= LEGACY_FIRST_UNTIL['光明日报']:
+        recs = collect_legacy('光明日报', date)
+        if recs:
+            return recs
     node_tpl = base + 'html/layout/{ym}/{dd}/node_{n}.html'
     pages = parse_layout_pages(base + 'html/layout/index.html', date)
     if not pages:
@@ -514,6 +527,10 @@ def crawl_gmrb(date):
 
 def crawl_zqb(date):
     base = 'http://zqb.cyol.com/'
+    if date <= LEGACY_FIRST_UNTIL['中国青年报']:
+        recs = collect_legacy('中国青年报', date)
+        if recs:
+            return recs
     node_tpl = base + 'pc/layout/{ym}/{dd}/node_{n}.html'
     pages = parse_layout_pages(base + 'pc/layout/index.html', date)
     if not pages:
@@ -568,14 +585,15 @@ def collect_pc(pages, date, parser, paper):
 
 
 def collect_legacy(paper, date):
-    """旧版流程：逐版取文章链接 -> 抓正文"""
+    """旧版流程：并发取各版文章链接 -> 抓正文"""
     pages = legacy_pages(paper, date)
     if not pages:
         return []
     tasks = []
-    for page in pages:
-        for art in legacy_articles(page['url'], paper, date):
-            tasks.append((page, art))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for page, arts in zip(pages, pool.map(lambda p: legacy_articles(p['url'], paper, date), pages)):
+            for art in arts:
+                tasks.append((page, art))
     logger.info('%s %s 旧版版面 %s 个，待抓正文 %s 条', paper, date, len(pages), len(tasks))
     if not tasks:
         return []

@@ -75,7 +75,7 @@ def dates(start, end):
 
 
 def tasks_for(papers, start, end):
-    out = []
+    per = {}
     for p in papers:
         st = HIST_START.get(p)
         if not st:
@@ -85,10 +85,19 @@ def tasks_for(papers, start, end):
         if s > end:
             log('跳过 %s：起点 %s 晚于结束日', p, s)
             continue
-        for d in dates(s, end):
-            if m.filled(p, d):
-                continue
-            out.append((p, d))
+        per[p] = [d for d in dates(s, end) if not m.filled(p, d)]
+    # 按日期轮转交错，让并发 worker 分散到不同报纸，避免集中压单一站点
+    out, i = [], 0
+    while True:
+        hit = False
+        for p in papers:
+            lst = per.get(p) or []
+            if i < len(lst):
+                out.append((p, lst[i]))
+                hit = True
+        if not hit:
+            break
+        i += 1
     return out
 
 
@@ -143,7 +152,7 @@ def main():
     ap.add_argument('--from', dest='start', default='2021-01-01')
     ap.add_argument('--to', dest='end', default='2025-12-31')
     ap.add_argument('--papers', default=','.join(HIST_START))
-    ap.add_argument('--workers', type=int, default=3, help='「报纸-日期」并发数')
+    ap.add_argument('--workers', type=int, default=6, help='「报纸-日期」并发数')
     ap.add_argument('--jobs', type=int, default=6, help='单日报纸内的正文并发数')
     ap.add_argument('--report', action='store_true', help='只输出覆盖率报表')
     args = ap.parse_args()
