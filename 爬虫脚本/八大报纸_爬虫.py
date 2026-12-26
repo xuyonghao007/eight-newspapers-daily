@@ -65,7 +65,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
+from datetime import datetime, timedelta
 from logging.handlers import RotatingFileHandler
 from urllib.parse import urljoin
 
@@ -767,10 +767,20 @@ def ck_channels():
 
     def walk(code, depth=0):
         url = f'{CK_API}?appId={CK_SIGN}&siteId={CK_SITE}&code={code}'
-        try:
-            raw = fetch(url)
-            data = json.loads(raw) if raw else {}
-        except Exception:
+        data = None
+        for _ in range(3):
+            try:
+                resp = requests.get(url, headers={
+                    **HEADERS,
+                    'Referer': 'https://www.cankaoxiaoxi.com/',
+                    'X-Requested-With': 'XMLHttpRequest',
+                }, timeout=20)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    break
+            except Exception:
+                time.sleep(0.8)
+        if not data:
             return
         for c in data.get('children') or []:
             alias = c.get('alias')
@@ -886,17 +896,23 @@ def crawl_cankao(date):
     return records
 
 
+def recent_dates(date, n):
+    """以 date 为终点向前取 n 天（含 date），按时间正序"""
+    end = datetime.strptime(date, '%Y-%m-%d')
+    return [(end - timedelta(days=i)).strftime('%Y-%m-%d') for i in range(n - 1, -1, -1)]
+
+
 def run_zhengce(date):
-    """调用政策解读子模块（独立脚本），只抓指定日期的新增条目"""
+    """调用政策解读子模块（独立脚本），回看近 3 天，按链接去重合并"""
     script = os.path.join(os.path.dirname(os.path.abspath(__file__)), '政策解读_爬虫.py')
     if not os.path.exists(script):
         logger.warning('政策解读子模块缺失：%s', script)
         return None
     try:
         proc = subprocess.run(
-            [sys.executable, script, '--date', date, '--jobs', str(JOBS)],
-            capture_output=True, text=True, encoding='utf-8', errors='ignore', timeout=1800)
-        for line in (proc.stdout or '').strip().splitlines()[-3:]:
+            [sys.executable, script, '--until', date, '--days', '3', '--jobs', str(JOBS)],
+            capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=1800)
+        for line in (proc.stdout or '').strip().splitlines()[-4:]:
             logger.info('政策解读 | %s', line)
         if proc.returncode != 0:
             logger.warning('政策解读子模块退出码 %s：%s', proc.returncode, (proc.stderr or '')[-300:])
@@ -1028,12 +1044,44 @@ TARGETS = PAPERS + PERIODICALS + XINHUA + POLICY
 JOBS = 6
 FETCH_BODY = True
 QIUSHI_REFRESH = False
+CATCHUP_DAYS = 4
+
+
+def day_file(paper, date):
+    return os.path.join(OUT_DIR, paper, date[:4], f'{date}.csv')
+
+
+def filled(paper, date):
+    """当日文件存在且至少有一条记录"""
+    p = day_file(paper, date)
+    if not os.path.exists(p):
+        return False
+    try:
+        with open(p, encoding='utf-8-sig', newline='') as fh:
+            for _ in csv.DictReader(fh):
+                return True
+    except Exception:
+        return False
+    return False
 
 
 def run(date, papers, combine=False):
     logger.info('===== 开始抓取 %s：%s =====', date, '、'.join(papers))
     started = datetime.now()
     result = {}
+    # 补漏：回看近 CATCHUP 天，补齐缺失或空的报纸分表（幂等）
+    for d in recent_dates(date, CATCHUP_DAYS)[:-1]:
+        for paper in [p for p in papers if p in CRAWLERS]:
+            if filled(paper, d):
+                continue
+            logger.info('%s %s 缺失，补抓', paper, d)
+            try:
+                recs = CRAWLERS[paper](d)
+            except Exception as exc:
+                logger.exception('%s %s 补抓失败: %s', paper, d, exc)
+                continue
+            n = save_records(paper, d, recs)
+            logger.info('%s %s 补抓完成：%s 条', paper, d, n)
     for paper in [p for p in papers if p in CRAWLERS]:
         if not FETCH_BODY:
             # 只抓版面与标题时走各报简化流程：仍调用适配器，但正文置空
@@ -1052,18 +1100,22 @@ def run(date, papers, combine=False):
         qiushi = run_qiushi(date, fetch_body=FETCH_BODY, refresh=QIUSHI_REFRESH)
     xinhua = None
     if '参考消息' in papers:
-        if FETCH_BODY:
+        # 参考消息网全天滚动发稿，07:30 只能拿到前夜稿件，故回看近 3 天并去重合并
+        total_new = total_all = 0
+        for d in recent_dates(date, 3):
+            if not FETCH_BODY:
+                logger.info('参考消息：--no-body 模式跳过')
+                break
             try:
-                recs = crawl_cankao(date)
+                recs = crawl_cankao(d)
             except Exception as exc:
-                logger.exception('参考消息 抓取失败: %s', exc)
+                logger.exception('参考消息 %s 抓取失败: %s', d, exc)
                 recs = []
-        else:
-            recs = []
-            logger.info('参考消息：--no-body 模式跳过')
-        total = save_records('参考消息', date, recs)
-        xinhua = (len(recs), total)
-        logger.info('参考消息 完成：新增 %s 条，当日累计 %s 条', len(recs), total)
+            total = save_records('参考消息', d, recs)
+            total_new += len(recs)
+            total_all += total
+            logger.info('参考消息 %s 完成：新增 %s 条，当日累计 %s 条', d, len(recs), total)
+        xinhua = (total_new, total_all)
     zhengce = None
     if '政策解读' in papers:
         zhengce = run_zhengce(date)

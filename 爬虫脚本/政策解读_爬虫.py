@@ -166,6 +166,7 @@ def main():
     p = argparse.ArgumentParser(description='中国政府网政策解读抓取')
     p.add_argument('--date', help='抓指定日期（YYYY-MM-DD），默认今天')
     p.add_argument('--days', type=int, default=0, help='补最近 N 天（含今天）')
+    p.add_argument('--until', help='配合 --days 使用，指定区间的结束日（默认今天）')
     p.add_argument('--since', help='从该日期补到昨天（历史回填）')
     p.add_argument('--no-body', action='store_true', help='只存标题，不抓正文')
     p.add_argument('--jobs', type=int, default=JOBS)
@@ -173,13 +174,14 @@ def main():
 
     with_body = not args.no_body
     today = datetime.now().strftime('%Y-%m-%d')
+    anchor = datetime.strptime(args.until or today, '%Y-%m-%d')
 
     if args.since:
         start = datetime.strptime(args.since, '%Y-%m-%d')
-        end = datetime.now() - timedelta(days=1)
+        end = anchor - timedelta(days=1)
     elif args.days:
-        start = datetime.now() - timedelta(days=args.days - 1)
-        end = datetime.now()
+        start = anchor - timedelta(days=args.days - 1)
+        end = anchor
     else:
         start = end = datetime.strptime(args.date or today, '%Y-%m-%d')
     start_s, end_s = start.strftime('%Y-%m-%d'), end.strftime('%Y-%m-%d')
