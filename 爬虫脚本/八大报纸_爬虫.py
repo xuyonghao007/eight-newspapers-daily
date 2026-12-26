@@ -588,12 +588,94 @@ def crawl_zqb(date):
 
 
 def crawl_ce(date):
+    if date <= CE_LEGACY_UNTIL:
+        recs = collect_ce_legacy(date)
+        if recs:
+            return recs
     base = 'http://paper.ce.cn/'
     node_tpl = base + 'pc/layout/{ym}/{dd}/node_{n}.html'
     pages = parse_layout_pages(base + 'pc/layout/index.html', date)
     if not pages:
         pages = probe_pages(node_tpl, date)
     return collect_pc(pages, date, parse_ce, '经济日报')
+
+
+# 经济日报旧版（2008-02 ~ 2022-12）：node_N.htm 版面页 + content_ID.htm 文章页，正文在 #ozoom
+CE_LEGACY = 'http://paper.ce.cn/jjrb/html/{y}-{m}/{d}/'
+CE_LEGACY_UNTIL = '2022-12-31'
+
+
+def ce_legacy_pages(date, max_page=28):
+    y, m, d = date.split('-')
+    base = CE_LEGACY.format(y=y, m=m, d=d)
+
+    def probe(n):
+        url = f'{base}node_{n}.htm'
+        html, status = fetch(url, retries=2, with_status=True)
+        return n, url, (html if status == 200 else None)
+
+    found = {}
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for n, url, html in pool.map(probe, range(1, max_page + 1)):
+            if html:
+                found[n] = url
+    return [{'序号': f'{n:02d}', '名称': f'第{n}版', 'url': found[n]} for n in sorted(found)]
+
+
+def ce_legacy_articles(page_url):
+    html = fetch(page_url)
+    if not html:
+        return []
+    soup = BeautifulSoup(html, 'lxml')
+    items, seen = [], set()
+    for a in soup.select('a[href*="content_"]'):
+        href = a['href']
+        if not re.search(r'content_\d+\.htm', href):
+            continue
+        url = urljoin(page_url, href)
+        title = clean(a.get_text())
+        if url in seen or not title or title in ('下一篇', '上一篇'):
+            continue
+        seen.add(url)
+        items.append({'标题': title, '链接': url})
+    return items
+
+
+def parse_ce_legacy(url):
+    html = fetch(url)
+    if not html:
+        return {}
+    soup = BeautifulSoup(html, 'lxml')
+    title_node = soup.select_one('td.font01')
+    return {'标题': clean(title_node.get_text()) if title_node else '',
+            '来源': '经济日报', '正文': paragraphs(soup.select_one('#ozoom'))}
+
+
+def collect_ce_legacy(date):
+    pages = ce_legacy_pages(date)
+    if not pages:
+        return []
+    tasks = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for page, arts in zip(pages, pool.map(lambda p: ce_legacy_articles(p['url']), pages)):
+            for art in arts:
+                tasks.append((page, art))
+    logger.info('经济日报 %s 旧版版面 %s 个，待抓正文 %s 条', date, len(pages), len(tasks))
+    if not tasks:
+        return []
+    records = []
+    with ThreadPoolExecutor(max_workers=JOBS) as pool:
+        futures = {pool.submit(parse_ce_legacy, art['链接']): (page, art) for page, art in tasks}
+        for fut in as_completed(futures):
+            page, art = futures[fut]
+            try:
+                detail = fut.result() or {}
+            except Exception as exc:
+                logger.warning('经济日报 旧版正文解析失败 %s: %s', art['链接'], exc)
+                detail = {}
+            records.append(build('经济日报', date, page, art, detail))
+    records.sort(key=lambda r: (r.get('版面序号') or '', r.get('标题') or ''))
+    return records
 
 
 def crawl_xhby(date):
