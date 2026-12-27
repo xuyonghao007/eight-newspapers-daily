@@ -869,6 +869,12 @@ QS_DIR = os.path.join(OUT_DIR, '求是')
 QS_YEAR_URLS = {
     2026: 'https://www.qstheory.cn/20251231/2d916da295774130ac2fb223fd208895/c.html',
     2025: 'https://www.qstheory.cn/20250101/f1fa7777504340aa8e6609e602eed4d1/c.html',
+    2024: 'http://www.qstheory.cn/dukan/qs/2024-01/01/c_1130050739.htm',
+    2023: 'http://www.qstheory.cn/dukan/qs/2023-01/01/c_1129248666.htm',
+    2022: 'http://www.qstheory.cn/dukan/qs/2022-01/01/c_1128224917.htm',
+    2021: 'http://www.qstheory.cn/dukan/qs/2021-01/01/c_1126937378.htm',
+    2020: 'http://www.qstheory.cn/dukan/qs/2020-01/01/c_1125412076.htm',
+    2019: 'http://www.qstheory.cn/dukan/qs/2019-01/01/c_1123932149.htm',
 }
 
 
@@ -878,8 +884,11 @@ def qs_issue_no(title):
 
 
 def qs_issue_date(url):
-    """期次链接路径含出版日期，如 /20261114/xxx/c.html"""
+    """期次链接路径含出版日期：新版 /20261114/xxx/c.html，旧版 /2024-01/01/c_xxx.htm"""
     m = re.search(r'/(\d{4})(\d{2})(\d{2})/', url or '')
+    if m:
+        return f'{m.group(1)}-{m.group(2)}-{m.group(3)}'
+    m = re.search(r'/(\d{4})-(\d{2})/(\d{2})/', url or '')
     return f'{m.group(1)}-{m.group(2)}-{m.group(3)}' if m else ''
 
 
@@ -913,7 +922,10 @@ def qs_toc(issue_url):
     for a in soup.find_all('a', href=True):
         href = a['href']
         title = clean(a.get_text())
-        if not href.endswith('/c.html') or len(title) < 4 or '本期导读' in title:
+        # 新版期次为 /c.html，2019-2024 旧版期次为 c_XXXX.htm
+        if not (href.endswith('/c.html') or re.search(r'/c_\d+\.htm', href)):
+            continue
+        if len(title) < 4 or '本期导读' in title or '网站声明' in title:
             continue
         url = urljoin(issue_url, href)
         if url == issue_url or url in seen:
