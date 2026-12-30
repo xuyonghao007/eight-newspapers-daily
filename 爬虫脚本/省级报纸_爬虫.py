@@ -118,6 +118,24 @@ PAPER_CFG = {
 
 _thread = threading.local()
 _write_lock = threading.Lock()
+_host_lock = threading.Lock()
+_host_next = {}
+# 站点级最小请求间隔（秒）：省级站点多为小型服务器，过快会返回 403
+HOST_INTERVAL = float(os.environ.get('PROV_HOST_INTERVAL', '0.35'))
+
+
+def _throttle(url):
+    iv = HOST_INTERVAL
+    if not iv:
+        return
+    host = re.sub(r'^https?://([^/:]+).*$', r'\1', url)
+    with _host_lock:
+        now = time.time()
+        nxt = _host_next.get(host, 0)
+        _host_next[host] = max(now, nxt) + iv
+        wait = max(0.0, nxt - now)
+    if wait:
+        time.sleep(wait)
 
 
 def session():
@@ -131,6 +149,7 @@ def session():
 
 def fetch(url, retries=2, timeout=25):
     for i in range(retries):
+        _throttle(url)
         try:
             r = session().get(url, timeout=timeout)
             if r.status_code == 200:
@@ -140,6 +159,10 @@ def fetch(url, retries=2, timeout=25):
                 return t
             if r.status_code == 404:
                 return None
+            if r.status_code in (403, 429, 503):
+                # 站点限流：退避后重试，避免整段数据被误判为「无内容」
+                time.sleep(HOST_INTERVAL * 20 * (i + 1))
+                continue
         except Exception:
             time.sleep(1 + i)
     return None
